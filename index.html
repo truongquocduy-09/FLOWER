@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Cẩm Tú Cầu & Lam Tinh — 3D Point Cloud</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Font: Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <!-- Import Map cho Three.js ES Modules -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: radial-gradient(circle at 50% 40%, #fff6f9 0%, #fde3ed 55%, #f6cadb 100%);
+            font-family: 'Inter', sans-serif;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            cursor: grab;
+        }
+        canvas:active {
+            cursor: grabbing;
+        }
+        .glass-panel {
+            background: rgba(16, 20, 32, 0.58);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid rgba(173, 216, 255, 0.14);
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+        }
+    </style>
+</head>
+<body class="text-slate-700 antialiased">
+
+    <!-- WebGL Canvas Container -->
+    <div id="canvas-container" class="fixed inset-0 w-full h-full"></div>
+
+    <!-- Màn hình tải ngắn trong lúc sinh >1 triệu điểm -->
+    <div id="loader" class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#fde3ed] transition-opacity duration-700">
+        <div class="w-10 h-10 border-2 border-pink-400/30 border-t-sky-500 rounded-full animate-spin mb-4"></div>
+        <p class="text-sm text-rose-900/75 tracking-wide">Đang tạo hơn 1 triệu điểm Cẩm Tú Cầu & Lam Tinh...</p>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // ==========================================
+        // 1. HÀM TOÁN HỌC & BỘ SINH NGẪU NHIÊN CỐ ĐỊNH
+        // ==========================================
+        let _seed = 20260517;
+        function rand() {
+            // Mulberry32 PRNG nhanh và ổn định
+            _seed |= 0;
+            _seed = (_seed + 0x6D2B79F5) | 0;
+            let t = Math.imul(_seed ^ (_seed >>> 15), 1 | _seed);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        }
+
+        function randUniform(min, max) {
+            return min + (max - min) * rand();
+        }
+
+        function randNormal(mean = 0, std = 1) {
+            // Box-Muller transform
+            const u1 = Math.max(rand(), 1e-7);
+            const u2 = rand();
+            return mean + std * Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+        }
+
+        function clamp(v, lo, hi) {
+            return v < lo ? lo : (v > hi ? hi : v);
+        }
+
+        // Tạo hệ trục trực chuẩn (right, up, forward) từ vector hướng chuẩn hóa
+        function makeBasis(dx, dy, dz) {
+            const len = Math.hypot(dx, dy, dz) || 1;
+            const ux = dx / len, uy = dy / len, uz = dz / len;
+            const refX = Math.abs(uy) < 0.9 ? 0 : 1;
+            const refY = Math.abs(uy) < 0.9 ? 1 : 0;
+            const refZ = 0;
+
+            let rx = refY * uz - refZ * uy;
+            let ry = refZ * ux - refX * uz;
+            let rz = refX * uy - refY * ux;
+            const rLen = Math.hypot(rx, ry, rz) || 1;
+            rx /= rLen; ry /= rLen; rz /= rLen;
+
+            const fx = uy * rz - uz * ry;
+            const fy = uz * rx - ux * rz;
+            const fz = ux * ry - uy * rx;
+            return { rx, ry, rz, ux, uy, uz, fx, fy, fz };
+        }
+
+        // ==========================================
+        // 2. BỘ SINH BÓ HOA CẨM TÚ CẦU & LAM TINH (>1 TRIỆU ĐIỂM)
+        // ==========================================
+        function buildBouquetGeometry() {
+            const MAX_PTS = 1100000;
+            const positions = new Float32Array(MAX_PTS * 3);
+            const colors = new Float32Array(MAX_PTS * 3);
+// ... existing code ... -->
+                pushPt(
+                    tx, ty, tz,
+                    0.65 * sheen + randNormal(0, 0.02),
+                    0.91 * sheen + randNormal(0, 0.02),
+                    0.87 * sheen + randNormal(0, 0.02),
+                    0.0, 0.1, 1.0,
+                    0.0, 0.0
+                );
+            }
+
+            // ------------------------------------------
+            // 2F. BÓ CÀNH HOA XANH LÁ PHÍA DƯỚI (~36,000 ĐIỂM)
+            // ------------------------------------------
+            const N_BOTTOM_STEMS = 18;
+            const PTS_PER_BOTTOM_STEM = 2000;
+            for (let s = 0; s < N_BOTTOM_STEMS; s++) {
+                // Phân bố chụm ở eo thắt ruy băng rồi tỏa nhẹ ra bên dưới chân giấy gói
+                const isInner = s < 6;
+                const ang = (s / (isInner ? 6 : N_BOTTOM_STEMS - 6)) * Math.PI * 2 + randUniform(-0.18, 0.18);
+                const topR = isInner ? randUniform(0.02, 0.07) : randUniform(0.06, 0.12);
+                const flareR = isInner ? randUniform(0.05, 0.13) : randUniform(0.14, 0.25);
+
+                const yStart = -0.35;
+                const yEnd = randUniform(-1.62, -1.36); // Nhô rõ bên dưới chân giấy gói (-1.12)
+                const stemRadius = randUniform(0.017, 0.026);
+                const bendPhase = randUniform(0, Math.PI * 2);
+                const bendAmp = randUniform(0.012, 0.028);
+
+                // Tông xanh thân cây tự nhiên (xanh rêu tươi -> xanh đậm)
+                const greenVar = randUniform(0.84, 1.12);
+                const baseR = 0.17 * greenVar;
+                const baseG = 0.44 * greenVar;
+                const baseB = 0.19 * greenVar;
+
+                for (let i = 0; i < PTS_PER_BOTTOM_STEM; i++) {
+                    if (i < 160) {
+                        // Mặt cắt vát sáng ở đầu dưới cùng của cành hoa
+                        const cr = stemRadius * Math.sqrt(rand());
+                        const ca = randUniform(0, Math.PI * 2);
+                        const cx = Math.cos(ang) * flareR + Math.cos(bendPhase) * bendAmp;
+                        const cz = Math.sin(ang) * flareR + Math.sin(bendPhase) * bendAmp;
+                        const px = cx + cr * Math.cos(ca);
+                        const pz = cz + cr * Math.sin(ca);
+                        const py = yEnd + cr * Math.cos(ca) * 0.35;
+                        pushPt(
+                            px, py, pz,
+                            0.62 + randNormal(0, 0.03),
+                            0.78 + randNormal(0, 0.03),
+                            0.46 + randNormal(0, 0.03),
+                            0.1, -1.0, 0.1,
+                            0.0, 0.0
+                        );
+                    } else {
+                        // Thân cành trụ mảnh hơi cong tỏa nhẹ xuống dưới
+                        // Tập trung mật độ cao hơn ở phần lộ ra ngoài (t > 0.5)
+                        const t = rand() < 0.72 ? randUniform(0.48, 1.0) : rand();
+                        const y = yStart + (yEnd - yStart) * t;
+                        const curR = topR + (flareR - topR) * Math.pow(t, 1.15);
+                        const sway = Math.sin(t * Math.PI) * bendAmp;
+
+                        const cx = Math.cos(ang) * curR + Math.cos(bendPhase) * sway;
+                        const cz = Math.sin(ang) * curR + Math.sin(bendPhase) * sway;
+
+                        const theta = randUniform(0, Math.PI * 2);
+                        const rTube = stemRadius * (0.95 + 0.12 * t) + randNormal(0, 0.0018);
+                        const px = cx + rTube * Math.cos(theta);
+                        const pz = cz + rTube * Math.sin(theta);
+
+                        // Độ sáng nhẹ dọc thân & sậm hơn ở phần khuất trong giấy gói
+                        const shade = 0.72 + 0.32 * t + 0.06 * Math.sin(theta * 3.0);
+                        pushPt(
+                            px, y, pz,
+                            baseR * shade + randNormal(0, 0.02),
+                            baseG * shade + randNormal(0, 0.025),
+                            baseB * shade + randNormal(0, 0.02),
+                            Math.cos(theta), -0.1, Math.sin(theta),
+                            0.0, 0.0
+                        );
+                    }
+                }
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions.subarray(0, ptr * 3), 3));
+// ... existing code ... -->
+                positions[i3] = r * Math.cos(th);
+                positions[i3 + 1] = y;
+                positions[i3 + 2] = r * Math.sin(th);
+
+                const tint = rand();
+                if (tint < 0.55) {
+                    // Hạt lấp lánh xanh trời nhẹ
+                    colors[i3] = 0.25 + 0.25 * rand();
+                    colors[i3 + 1] = 0.62 + 0.22 * rand();
+                    colors[i3 + 2] = 0.98;
+                } else {
+                    // Hạt ánh trắng hồng pastel
+                    colors[i3] = 0.96;
+                    colors[i3 + 1] = 0.78 + 0.18 * rand();
+                    colors[i3 + 2] = 0.88 + 0.10 * rand();
+                }
+                phases[i] = randUniform(0, Math.PI * 2);
+            }
+// ... existing code ... -->
+                float diff = max(dot(n, keyLight), 0.0);
+                float rim = max(dot(n, rimLight), 0.0) * 0.25;
+                float spot = exp(-0.34 * length(pos - vec3(0.0, 0.85, 0.1)));
+
+                float lighting = 0.42 + 0.46 * diff + rim + 0.22 * spot;
+                vColor = color * lighting;
+            }
+        `;
+// ... existing code ... -->
+                float depthScale = clamp(4.5 / max(-mvPosition.z, 1.0), 0.85, 1.45);
+                gl_PointSize = 2.15 * depthScale * min(uPixelRatio, 1.5);
+
+                // Giữ màu xanh Morpho rực rỡ, sắc nét trên nền hồng phấn sáng
+                vColor = color * 1.08;
+            }
+        `;
+// ... existing code ... -->
+                float dist = dot(c, c);
+                if (dist > 0.25) discard;
+
+                float alpha = smoothstep(0.25, 0.02, dist) * vLife * 0.85;
+                vec3 col = mix(vec3(0.08, 0.45, 0.95), vec3(0.28, 0.78, 1.0), vLife);
+                gl_FragColor = vec4(col, alpha);
+            }
+        `;
+// ... existing code ... -->
+        function init() {
+            const container = document.getElementById('canvas-container');
+            const scene = new THREE.Scene();
+            scene.background = null; // Để lộ nền gradient hồng phấn pastel từ CSS
+
+            const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 60);
+            const defaultTarget = new THREE.Vector3(0, 0.12, 0);
+            const defaultCamPos = new THREE.Vector3(0.0, 2.28, 4.18); // Lùi nhẹ để thấy trọn cả bó cành phía dưới
+            camera.position.copy(defaultCamPos);
+
+            const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+            const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+            renderer.setPixelRatio(pixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+// ... existing code ... -->
+            const stardustPoints = new THREE.Points(
+                buildStardustGeometry(STARDUST_COUNT),
+                new THREE.ShaderMaterial({
+                    vertexShader: stardustVertexShader,
+                    fragmentShader: stardustFragmentShader,
+                    uniforms: stardustUniforms,
+                    transparent: true,
+                    depthWrite: false,
+                    blending: THREE.NormalBlending
+                })
+            );
+            scene.add(stardustPoints);
+
+            // Sinh Bướm Morpho Xanh Dương 3D (15,000 điểm)
+            const butterflyData = buildButterflyGeometry();
+            const butterflyUniforms = {
+                uFlyTime: { value: 0.0 },
+                uPixelRatio: { value: pixelRatio }
+            };
+            const butterflyPoints = new THREE.Points(
+                butterflyData.geometry,
+                new THREE.ShaderMaterial({
+                    vertexShader: butterflyVertexShader,
+                    fragmentShader: butterflyFragmentShader,
+                    uniforms: butterflyUniforms,
+                    transparent: true,
+                    depthWrite: true,
+                    blending: THREE.NormalBlending
+                })
+            );
+            scene.add(butterflyPoints);
+
+            // Sinh Vệt Bụi Sáng Phía Sau Bướm (600 điểm)
+            const TRAIL_COUNT = 600;
+            const trail = createButterflyTrail(TRAIL_COUNT);
+            const trailUniforms = {
+                uFlyTime: { value: 0.0 },
+                uPixelRatio: { value: pixelRatio }
+            };
+            const trailPoints = new THREE.Points(
+                trail.geometry,
+                new THREE.ShaderMaterial({
+                    vertexShader: trailVertexShader,
+                    fragmentShader: trailFragmentShader,
+                    uniforms: trailUniforms,
+                    transparent: true,
+                    depthWrite: false,
+                    blending: THREE.NormalBlending
+                })
+            );
+            scene.add(trailPoints);
+// ... existing code ... -->
