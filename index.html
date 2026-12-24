@@ -1,0 +1,1475 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Bó Hoa Hồng & Hoa Ly — 3D Point Cloud</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #131c33;
+            font-family: 'Inter', sans-serif;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            cursor: grab;
+        }
+        canvas:active {
+            cursor: grabbing;
+        }
+    </style>
+</head>
+<body class="bg-[#131c33] text-slate-100 antialiased">
+
+    <!-- Khung hiển thị WebGL 3D -->
+    <div id="canvas-container" class="fixed inset-0 w-full h-full"></div>
+
+    <!-- Màn hình chờ nhẹ trong lúc khởi tạo hạt 3D -->
+    <div id="loader" class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#131c33] px-6 text-center transition-opacity duration-700">
+        <div class="w-10 h-10 border-2 border-pink-300/25 border-t-pink-300 rounded-full animate-spin mb-4"></div>
+        <p id="loader-text" class="text-sm text-pink-100/85 tracking-wide">Đang tạo bó Hoa Hồng, Hoa Ly & khu vườn hoa...</p>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // ==========================================
+        // 1. TIỆN ÍCH TOÁN HỌC & QUỸ ĐẠO CHÚ THỎ
+        // ==========================================
+        let seed = 202612;
+        function rand() {
+            seed |= 0;
+            seed = (seed + 0x6D2B79F5) | 0;
+            let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        }
+
+        function randUniform(min, max) {
+            return min + (max - min) * rand();
+        }
+
+        let hasSpare = false;
+        let spare = 0;
+        function randNormal(mean = 0, std = 1) {
+            if (hasSpare) {
+                hasSpare = false;
+                return mean + std * spare;
+            }
+            let u, v, s;
+            do {
+                u = rand() * 2 - 1;
+                v = rand() * 2 - 1;
+                s = u * u + v * v;
+            } while (s >= 1 || s === 0);
+            const mul = Math.sqrt(-2.0 * Math.log(s) / s);
+            spare = v * mul;
+            hasSpare = true;
+            return mean + std * (u * mul);
+        }
+
+        function clamp(val, min, max) {
+            return val < min ? min : (val > max ? max : val);
+        }
+
+        // Tạo hệ trục trực chuẩn có trục +Y hướng theo vector (dx, dy, dz)
+        function buildBasisFromDir(dx, dy, dz) {
+            const len = Math.hypot(dx, dy, dz) + 1e-8;
+            const yx = dx / len, yy = dy / len, yz = dz / len;
+
+            const rx = Math.abs(yx) < 0.9 ? 1 : 0;
+            const ry = 0;
+            const rz = Math.abs(yx) < 0.9 ? 0 : 1;
+
+            let xx = ry * yz - rz * yy;
+            let xy = rz * yx - rx * yz;
+            let xz = rx * yy - ry * yx;
+            const xlen = Math.hypot(xx, xy, xz) + 1e-8;
+            xx /= xlen; xy /= xlen; xz /= xlen;
+
+            const zx = xy * yz - xz * yy;
+            const zy = xz * yx - xx * yz;
+            const zz = xx * yy - xy * yx;
+
+            return { xx, xy, xz, yx, yy, yz, zx, zy, zz };
+        }
+
+        // Quỹ đạo xoắn ốc chậm rãi của chú thỏ trắng từ chân bó hoa lên đỉnh
+        const BUILD_DURATION = 11.5;
+        const FADE_DURATION = 1.6;
+        function getRabbitSpiralPos(progress, out) {
+            const p = clamp(progress, 0, 1);
+            const turns = 2.1;
+            const angle = p * Math.PI * 2.0 * turns - Math.PI * 0.35;
+            const radius = 0.80 + 0.72 * Math.sin(p * Math.PI * 0.85) + 0.16 * p;
+            const hop = Math.abs(Math.sin(p * Math.PI * 18.0)) * 0.12;
+            const y = -0.95 + p * 2.45 + hop;
+            out.x = Math.cos(angle) * radius;
+            out.y = y;
+            out.z = Math.sin(angle) * radius;
+            return out;
+        }
+
+        // ==========================================
+        // 2. BỘ SINH BÓ HOA HỒNG & HOA LY SẮC NÉT
+        // ==========================================
+        function buildBouquetGeometry(densityScale) {
+            const sc = (n) => Math.max(120, Math.floor(n * densityScale));
+
+            const N_SKIRT = sc(38000);
+            const N_INNER_CONE = sc(46000);
+            const BACK_SHEETS = 3, PTS_BACK = sc(16000);
+            const WING_SHEETS = 4, PTS_WING = sc(13500);
+            const FRONT_SHEETS = 5, PTS_FRONT = sc(8000);
+            const TOTAL_PAPER = N_SKIRT + N_INNER_CONE + BACK_SHEETS * PTS_BACK + WING_SHEETS * PTS_WING + FRONT_SHEETS * PTS_FRONT;
+
+            const N_RIBBON_BAND = sc(11000);
+            const N_RIBBON_KNOT = sc(4500);
+            const N_RIBBON_BOW = sc(20000);
+            const N_RIBBON_TAILS = sc(16000);
+            const TOTAL_RIBBON = N_RIBBON_BAND + N_RIBBON_KNOT + N_RIBBON_BOW + N_RIBBON_TAILS;
+
+            const N_STEMS = 14, PTS_STEM = sc(1200);
+            const TOTAL_STEMS = N_STEMS * PTS_STEM;
+
+            // 15 bông Hoa Hồng + 6 bông Hoa Ly
+            const N_ROSES = 15, PTS_ROSE = sc(23500);
+            const TOTAL_ROSES = N_ROSES * PTS_ROSE;
+
+            const N_LILIES = 6, PTS_LILY = sc(23000);
+            const TOTAL_LILIES = N_LILIES * PTS_LILY;
+
+            // 30 cụm hoa bi trắng kem chen nhẹ các khe hở
+            const N_GYPSO = 30, PTS_GYPSO = sc(680);
+            const TOTAL_GYPSO = N_GYPSO * PTS_GYPSO;
+
+            // 32 lá xanh ôm gọn bên trong miệng giấy gói
+            const N_LEAVES = 32, PTS_LEAF = sc(1500);
+            const TOTAL_LEAVES = N_LEAVES * PTS_LEAF;
+
+            const TOTAL_POINTS = TOTAL_PAPER + TOTAL_RIBBON + TOTAL_STEMS + TOTAL_ROSES + TOTAL_LILIES + TOTAL_GYPSO + TOTAL_LEAVES;
+
+            const positions = new Float32Array(TOTAL_POINTS * 3);
+            const startPositions = new Float32Array(TOTAL_POINTS * 3);
+            const colors = new Float32Array(TOTAL_POINTS * 3);
+            const normals = new Float32Array(TOTAL_POINTS * 3);
+            const metas = new Float32Array(TOTAL_POINTS * 2); // [spawnTime, seed]
+
+            const tmpStart = { x: 0, y: 0, z: 0 };
+            let ptr = 0;
+
+            function pushPoint(px, py, pz, r, g, b, nx, ny, nz) {
+                const i3 = ptr * 3;
+                const i2 = ptr * 2;
+                positions[i3] = px;
+                positions[i3 + 1] = py;
+                positions[i3 + 2] = pz;
+
+                // Tính thời điểm hạt bay ra từ vị trí của chú thỏ theo độ cao y
+                const heightNorm = clamp((py + 1.05) / 2.45, 0.0, 1.0);
+                const pSpawn = clamp(heightNorm * 0.90 + randUniform(-0.04, 0.05), 0.0, 0.97);
+                getRabbitSpiralPos(pSpawn, tmpStart);
+
+                startPositions[i3] = tmpStart.x + randNormal(0, 0.055);
+                startPositions[i3 + 1] = tmpStart.y + randNormal(0, 0.055);
+                startPositions[i3 + 2] = tmpStart.z + randNormal(0, 0.055);
+
+                colors[i3] = clamp(r, 0, 1);
+                colors[i3 + 1] = clamp(g, 0, 1);
+                colors[i3 + 2] = clamp(b, 0, 1);
+
+                const nlen = Math.hypot(nx, ny, nz) + 1e-8;
+                normals[i3] = nx / nlen;
+                normals[i3 + 1] = ny / nlen;
+                normals[i3 + 2] = nz / nlen;
+
+                metas[i2] = pSpawn * BUILD_DURATION;
+                metas[i2 + 1] = rand();
+                ptr++;
+            }
+
+            // ------------------------------------------
+            // A. GIẤY GÓI HỒNG PHẤN KÍN 360° (ĐÚNG HƯỚNG CHÍNH DIỆN +Z)
+            // ------------------------------------------
+            // 1. Chân váy giấy dưới eo (y = -0.15 -> -1.05)
+            for (let i = 0; i < N_SKIRT; i++) {
+                let v = rand();
+                if (rand() < 0.16) v = 0.92 + 0.08 * rand();
+                const theta = randUniform(0, Math.PI * 2);
+                const y = -0.15 - v * 0.90;
+                const pleat = 0.052 * Math.sin(theta * 7.0 + 0.4) * v + 0.025 * Math.cos(theta * 11.0 - v * 2.0) * v;
+                const rad = 0.22 + 0.24 * Math.pow(v, 0.85) + pleat + randNormal(0, 0.005);
+                const s = Math.sin(theta), c = Math.cos(theta);
+                const shade = 0.88 + 0.09 * Math.sin(theta * 7.0 + 0.4) - 0.08 * v;
+                pushPoint(
+                    rad * s, y, rad * c,
+                    0.95 * shade + randNormal(0, 0.015),
+                    0.69 * shade + randNormal(0, 0.015),
+                    0.81 * shade + randNormal(0, 0.015),
+                    s, -0.18, c
+                );
+            }
+
+            // 2. Lớp phễu lót kín 360°
+            for (let i = 0; i < N_INNER_CONE; i++) {
+                const v = Math.pow(rand(), 0.78);
+                const theta = randUniform(0, Math.PI * 2);
+                const s = Math.sin(theta), c = Math.cos(theta);
+                const coneHeight = 0.78 - 0.11 * c;
+                const y = -0.15 + v * coneHeight;
+                const wave = 0.022 * Math.sin(theta * 6.0) * v;
+                const rad = 0.22 + 0.59 * Math.pow(v, 0.92) + wave + randNormal(0, 0.004);
+                const shade = 0.80 + 0.16 * v;
+                pushPoint(
+                    rad * s, y, rad * c,
+                    0.92 * shade + randNormal(0, 0.014),
+                    0.62 * shade + randNormal(0, 0.014),
+                    0.75 * shade + randNormal(0, 0.014),
+                    s, 0.26, c
+                );
+            }
+
+            // 3. Các tờ giấy gói cánh bướm nhiều lớp viền sáng
+            function addPaperSheet(count, centerAngle, arcWidth, height, flareRad, layerOffset, scallopAmp) {
+                for (let i = 0; i < count; i++) {
+                    let u, v, isRim = false;
+                    const mode = rand();
+                    if (mode < 0.22) {
+                        u = randUniform(-1, 1);
+                        v = 0.94 + 0.06 * rand();
+                        isRim = true;
+                    } else if (mode < 0.30) {
+                        u = (rand() < 0.5 ? -1 : 1) * (0.91 + 0.09 * rand());
+                        v = rand();
+                        isRim = true;
+                    } else {
+                        u = randUniform(-1, 1);
+                        v = Math.pow(rand(), 0.76);
+                    }
+
+                    const topCurve = 1.0 - scallopAmp * (u * u);
+                    const y = -0.15 + v * height * topCurve;
+                    const angle = centerAngle + u * arcWidth * (0.34 + 0.66 * v);
+                    const fold = 0.038 * Math.sin(u * Math.PI * 1.5) * v;
+                    const rad = 0.22 + layerOffset + flareRad * Math.pow(v, 0.92) + fold + randNormal(0, 0.004);
+                    const s = Math.sin(angle), c = Math.cos(angle);
+
+                    const rimBoost = isRim ? 1.18 : 1.0;
+                    const rCol = (0.93 + 0.05 * v) * rimBoost + randNormal(0, 0.015);
+                    const gCol = (0.65 + 0.14 * v) * rimBoost + randNormal(0, 0.015);
+                    const bCol = (0.78 + 0.12 * v) * rimBoost + randNormal(0, 0.015);
+
+                    pushPoint(rad * s, y, rad * c, rCol, gCol, bCol, s, 0.3, c);
+                }
+            }
+
+            // 3 tờ cao khung nền phía sau (-Z)
+            addPaperSheet(PTS_BACK, Math.PI,        0.58, 1.56, 0.86, 0.10, 0.05);
+            addPaperSheet(PTS_BACK, Math.PI - 0.46, 0.52, 1.48, 0.88, 0.07, 0.06);
+            addPaperSheet(PTS_BACK, Math.PI + 0.46, 0.52, 1.48, 0.88, 0.07, 0.06);
+
+            // 4 tờ cánh bướm đối xứng hai bên trái/phải (±X)
+            addPaperSheet(PTS_WING,  Math.PI * 0.56, 0.50, 1.20, 0.95, 0.06, 0.10);
+            addPaperSheet(PTS_WING, -Math.PI * 0.56, 0.50, 1.20, 0.95, 0.06, 0.10);
+            addPaperSheet(PTS_WING,  Math.PI * 0.38, 0.42, 0.92, 0.88, 0.03, 0.14);
+            addPaperSheet(PTS_WING, -Math.PI * 0.38, 0.42, 0.92, 0.88, 0.03, 0.14);
+
+            // 5 tờ cổ giấy thấp ôm dưới mặt trước (+Z)
+            addPaperSheet(PTS_FRONT,  0.00, 0.38, 0.70, 0.78, 0.00, 0.20);
+            addPaperSheet(PTS_FRONT,  0.38, 0.36, 0.73, 0.80, 0.01, 0.19);
+            addPaperSheet(PTS_FRONT, -0.38, 0.36, 0.73, 0.80, 0.01, 0.19);
+            addPaperSheet(PTS_FRONT,  0.70, 0.34, 0.79, 0.83, 0.03, 0.18);
+            addPaperSheet(PTS_FRONT, -0.70, 0.34, 0.79, 0.83, 0.03, 0.18);
+
+            // ------------------------------------------
+            // B. RUY BĂNG SATIN TRẮNG KEM (HƯỚNG CHÍNH DIỆN +Z)
+            // ------------------------------------------
+            const yWaist = -0.15;
+            const rWaist = 0.245;
+
+            // 1. Vòng ruy băng quấn quanh eo
+            for (let i = 0; i < N_RIBBON_BAND; i++) {
+                const theta = randUniform(0, Math.PI * 2);
+                const y = yWaist + randUniform(-0.046, 0.046);
+                const rad = rWaist + randNormal(0, 0.004);
+                const s = Math.sin(theta), c = Math.cos(theta);
+                const sheen = 0.92 + 0.08 * Math.abs(c);
+                pushPoint(
+                    rad * s, y, rad * c,
+                    0.98 * sheen + randNormal(0, 0.012),
+                    0.96 * sheen + randNormal(0, 0.012),
+                    0.95 * sheen + randNormal(0, 0.012),
+                    s, 0.0, c
+                );
+            }
+
+            // 2. Nút thắt trung tâm phía trước (+Z)
+            for (let i = 0; i < N_RIBBON_KNOT; i++) {
+                const phi = randUniform(0, Math.PI * 2);
+                const cosT = randUniform(-1, 1);
+                const sinT = Math.sqrt(1 - cosT * cosT);
+                const r = 0.056 * Math.pow(rand(), 0.45);
+                pushPoint(
+                    r * sinT * Math.cos(phi) * 1.12,
+                    yWaist + r * cosT * 0.86,
+                    rWaist + 0.036 + r * sinT * Math.sin(phi) * 0.75,
+                    0.99 + randNormal(0, 0.012),
+                    0.97 + randNormal(0, 0.012),
+                    0.96 + randNormal(0, 0.012),
+                    sinT * Math.cos(phi), cosT, sinT * Math.sin(phi) + 0.6
+                );
+            }
+
+            // 3. Nơ kép phồng mềm (2 cặp tai nơ trái/phải)
+            for (let i = 0; i < N_RIBBON_BOW; i++) {
+                const isOuterLoop = i < N_RIBBON_BOW * 0.6;
+                const u = randUniform(0, Math.PI * 2);
+                const w = randUniform(-0.044, 0.044);
+                const scaleX = isOuterLoop ? 0.35 : 0.24;
+                const scaleY = isOuterLoop ? 0.135 : 0.10;
+                const zOffset = isOuterLoop ? 0.062 : 0.098;
+
+                const bx = scaleX * Math.sin(u);
+                const by = yWaist - 0.015 + scaleY * Math.sin(2.0 * u) + w;
+                const bz = rWaist + zOffset + 0.065 * Math.abs(Math.sin(u)) + randNormal(0, 0.004);
+                const sheen = 0.90 + 0.12 * Math.abs(Math.cos(u));
+                pushPoint(
+                    bx, by, bz,
+                    0.98 * sheen + randNormal(0, 0.014),
+                    0.96 * sheen + randNormal(0, 0.014),
+                    0.95 * sheen + randNormal(0, 0.014),
+                    Math.sin(u) * 0.25, 0.2, 1.0
+                );
+            }
+
+            // 4. Hai dải đuôi ruy băng rủ mềm xuống phía trước
+            const halfTails = N_RIBBON_TAILS >> 1;
+            for (let i = 0; i < N_RIBBON_TAILS; i++) {
+                const t = rand();
+                const w = randUniform(-0.038, 0.038);
+                let tx, ty, tz;
+                if (i < halfTails) {
+                    tx = -0.04 - 0.23 * Math.pow(t, 0.92) + 0.035 * Math.sin(t * 4.5) + w;
+                    ty = yWaist - 0.94 * t;
+                    tz = rWaist + 0.06 + 0.16 * t + 0.025 * Math.sin(t * 6.0) + randNormal(0, 0.004);
+                } else {
+                    tx = 0.04 + 0.15 * Math.pow(t, 1.08) - 0.042 * Math.sin(t * 4.0) + w;
+                    ty = yWaist - 1.00 * t;
+                    tz = rWaist + 0.07 + 0.20 * t + 0.022 * Math.cos(t * 5.0) + randNormal(0, 0.004);
+                }
+                const sheen = 0.92 + 0.08 * Math.sin(t * 5.0);
+                pushPoint(
+                    tx, ty, tz,
+                    0.98 * sheen + randNormal(0, 0.014),
+                    0.96 * sheen + randNormal(0, 0.014),
+                    0.95 * sheen + randNormal(0, 0.014),
+                    0.0, 0.15, 1.0
+                );
+            }
+
+            // ------------------------------------------
+            // C. LÕI 14 THÂN CÀNH XANH (THU GỌN BÊN TRONG)
+            // ------------------------------------------
+            for (let s = 0; s < N_STEMS; s++) {
+                const ang = (s / N_STEMS) * Math.PI * 2 + randUniform(-0.1, 0.1);
+                const endR = randUniform(0.14, 0.42);
+                const p0x = Math.cos(ang) * 0.05, p0y = -0.12, p0z = Math.sin(ang) * 0.05;
+                const p2x = Math.cos(ang) * endR, p2y = randUniform(0.46, 0.68), p2z = Math.sin(ang) * endR;
+                const p1x = (p0x + p2x) * 0.45, p1y = (p0y + p2y) * 0.55, p1z = (p0z + p2z) * 0.45;
+
+                for (let i = 0; i < PTS_STEM; i++) {
+                    const t = rand();
+                    const mt = 1 - t;
+                    const cx = mt * mt * p0x + 2 * mt * t * p1x + t * t * p2x;
+                    const cy = mt * mt * p0y + 2 * mt * t * p1y + t * t * p2y;
+                    const cz = mt * mt * p0z + 2 * mt * t * p1z + t * t * p2z;
+                    const th = randUniform(0, Math.PI * 2);
+                    const r = 0.014 + randNormal(0, 0.002);
+                    const c = Math.cos(th), sn = Math.sin(th);
+                    pushPoint(
+                        cx + r * c, cy, cz + r * sn,
+                        0.15 + 0.06 * t, 0.42 + 0.10 * t, 0.17 + 0.05 * t,
+                        c, 0.15, sn
+                    );
+                }
+            }
+
+            // ------------------------------------------
+            // D. BỐ CỤC ÔM KHÍT: 15 HOA HỒNG + 6 HOA LY
+            // ------------------------------------------
+            const rosePalettes = [
+                { core: [0.68, 0.05, 0.22], mid: [0.97, 0.24, 0.44], rim: [1.00, 0.64, 0.76] }, // Đỏ hồng nhung
+                { core: [0.80, 0.48, 0.06], mid: [1.00, 0.78, 0.22], rim: [1.00, 0.92, 0.62] }, // Vàng mật ong
+                { core: [0.85, 0.24, 0.14], mid: [1.00, 0.48, 0.34], rim: [1.00, 0.74, 0.62] }, // Cam san hô
+                { core: [0.76, 0.16, 0.48], mid: [0.98, 0.44, 0.72], rim: [1.00, 0.72, 0.88] }, // Hồng cánh sen
+                { core: [0.42, 0.22, 0.82], mid: [0.70, 0.56, 1.00], rim: [0.92, 0.86, 1.00] }  // Tím oải hương sáng (nổi bật trên giấy hồng)
+            ];
+
+            const roseSpecs = [
+                // Tầng đỉnh (tâm bó hoa)
+                { x: 0.00, y: 1.07, z: 0.00, s: 0.265, p: 0, tilt: 0.85 }
+            ];
+            const lilySpecs = [];
+
+            // Vòng 1: 5 bông ôm sát quanh tâm (3 Hoa Hồng + 2 Hoa Ly)
+            const ring1R = 0.365;
+            const ring1Types = ['rose', 'lily', 'rose', 'lily', 'rose'];
+            const ring1Pal = [1, 0, 3, 0, 2];
+            for (let k = 0; k < 5; k++) {
+                const a = (k / 5) * Math.PI * 2 + 0.18;
+                const fx = Math.cos(a) * ring1R;
+                const fz = Math.sin(a) * ring1R;
+                if (ring1Types[k] === 'rose') {
+                    roseSpecs.push({ x: fx, y: 0.96, z: fz, s: 0.240, p: ring1Pal[k], tilt: 0.85 });
+                } else {
+                    lilySpecs.push({ x: fx, y: 0.97, z: fz, s: 0.285 });
+                }
+            }
+
+            // Vòng 2: 10 bông viền ngoài ôm khít (6 Hoa Hồng + 4 Hoa Ly)
+            const ring2R = 0.65;
+            const ring2Types = ['lily', 'rose', 'rose', 'lily', 'rose', 'rose', 'lily', 'rose', 'lily', 'rose'];
+            const ring2Pal = [0, 0, 4, 0, 1, 2, 0, 3, 0, 4];
+            for (let k = 0; k < 10; k++) {
+                const a = (k / 10) * Math.PI * 2 + 0.45;
+                const fx = Math.cos(a) * ring2R;
+                const fz = Math.sin(a) * ring2R;
+                if (ring2Types[k] === 'rose') {
+                    roseSpecs.push({ x: fx, y: 0.79, z: fz, s: 0.228, p: ring2Pal[k], tilt: 0.88 });
+                } else {
+                    lilySpecs.push({ x: fx, y: 0.80, z: fz, s: 0.268 });
+                }
+            }
+
+            // Vòng 3: 5 bông Hoa Hồng tầng thấp mặt trước & hai bên che kín thân cành
+            const frontOffsets = [-1.06, -0.52, 0.0, 0.52, 1.06];
+            const frontY = [0.60, 0.56, 0.53, 0.56, 0.60];
+            const frontPal = [3, 1, 2, 4, 0];
+            for (let k = 0; k < frontOffsets.length; k++) {
+                const a = Math.PI * 0.5 + frontOffsets[k];
+                const rFront = k === 2 ? 0.56 : 0.61;
+                roseSpecs.push({
+                    x: Math.cos(a) * rFront,
+                    y: frontY[k],
+                    z: Math.sin(a) * rFront,
+                    s: 0.215,
+                    p: frontPal[k],
+                    tilt: 1.35
+                });
+            }
+
+            // Sinh 15 bông Hoa Hồng xoáy sắc nét có viền sáng mềm ở mép cánh
+            const goldenAngle = 2.39996323;
+            const PETALS_PER_ROSE = 26;
+
+            for (let rIdx = 0; rIdx < roseSpecs.length; rIdx++) {
+                const rs = roseSpecs[rIdx];
+                const pal = rosePalettes[rs.p];
+                const basis = buildBasisFromDir(rs.x * rs.tilt, 1.0, rs.z * rs.tilt);
+                const spin = randUniform(0, Math.PI * 2);
+
+                for (let i = 0; i < PTS_ROSE; i++) {
+                    const pIdx = i % PETALS_PER_ROSE;
+                    const tLayer = pIdx / (PETALS_PER_ROSE - 1);
+                    const pAngle = spin + pIdx * goldenAngle;
+
+                    let u, vNorm, isRim = false;
+                    if (rand() < 0.15) {
+                        u = 0.95 + 0.05 * rand();
+                        vNorm = randUniform(-1, 1);
+                        isRim = true;
+                    } else {
+                        u = Math.pow(rand(), 0.72);
+                        vNorm = randUniform(-1, 1);
+                    }
+
+                    const petalRad = rs.s * (0.12 + 0.88 * Math.pow(tLayer, 0.75));
+                    const petalHeight = rs.s * (0.58 + 0.42 * (1.0 - tLayer * 0.3));
+                    const angularSpan = (0.52 + 0.34 * tLayer) * Math.sin(Math.pow(u, 0.65) * Math.PI * 0.92 + 0.12);
+
+                    const theta = pAngle + vNorm * angularSpan;
+                    const curl = Math.pow(u, 2.3) * (0.04 + 0.16 * tLayer) * rs.s;
+                    const rLocal = petalRad * (0.28 + 0.72 * Math.sin(u * Math.PI * 0.55)) + curl;
+                    const yLocal = petalHeight * u * (1.0 - 0.24 * tLayer * u * u) - 0.08 * rs.s * (vNorm * vNorm) * u;
+
+                    const lx = rLocal * Math.cos(theta) + randNormal(0, 0.0018);
+                    const ly = yLocal + randNormal(0, 0.0018);
+                    const lz = rLocal * Math.sin(theta) + randNormal(0, 0.0018);
+
+                    const px = rs.x + lx * basis.xx + ly * basis.yx + lz * basis.zx;
+                    const py = rs.y + lx * basis.xy + ly * basis.yy + lz * basis.zy;
+                    const pz = rs.z + lx * basis.xz + ly * basis.yz + lz * basis.zz;
+
+                    let cr, cg, cb;
+                    if (isRim) {
+                        const rimBlend = 0.40 + 0.52 * tLayer;
+                        cr = pal.mid[0] * (1 - rimBlend) + pal.rim[0] * rimBlend;
+                        cg = pal.mid[1] * (1 - rimBlend) + pal.rim[1] * rimBlend;
+                        cb = pal.mid[2] * (1 - rimBlend) + pal.rim[2] * rimBlend;
+                    } else {
+                        const shade = 0.48 + 0.52 * u;
+                        const mixM = clamp(tLayer * 0.5 + u * 0.7, 0, 1);
+                        cr = (pal.core[0] * (1 - mixM) + pal.mid[0] * mixM) * shade;
+                        cg = (pal.core[1] * (1 - mixM) + pal.mid[1] * mixM) * shade;
+                        cb = (pal.core[2] * (1 - mixM) + pal.mid[2] * mixM) * shade;
+                    }
+
+                    const nx = Math.cos(theta) * basis.xx + 0.65 * basis.yx + Math.sin(theta) * basis.zx;
+                    const ny = Math.cos(theta) * basis.xy + 0.65 * basis.yy + Math.sin(theta) * basis.zy;
+                    const nz = Math.cos(theta) * basis.xz + 0.65 * basis.yz + Math.sin(theta) * basis.zz;
+
+                    pushPoint(px, py, pz, cr, cg, cb, nx, ny, nz);
+                }
+            }
+
+            // Sinh 6 bông Hoa Ly Stargazer 6 cánh dài viền trắng tinh & 6 nhụy vàng cam
+            for (let lIdx = 0; lIdx < lilySpecs.length; lIdx++) {
+                const ls = lilySpecs[lIdx];
+                const basis = buildBasisFromDir(ls.x * 0.90, 1.0, ls.z * 0.90);
+                const spin = randUniform(0, Math.PI * 2);
+                const stamenPts = Math.floor(PTS_LILY * 0.14);
+
+                for (let i = 0; i < PTS_LILY; i++) {
+                    if (i < stamenPts) {
+                        const stIdx = i % 6;
+                        const stAng = spin + stIdx * (Math.PI / 3) + 0.25;
+                        const t = rand();
+                        const isAnther = t > 0.82;
+                        const rSt = ls.s * 0.36 * Math.sin(t * Math.PI * 0.65);
+                        const ySt = ls.s * 0.62 * t;
+                        const spread = isAnther ? 0.015 : 0.004;
+
+                        const lx = rSt * Math.cos(stAng) + randNormal(0, spread);
+                        const ly = ySt + randNormal(0, spread);
+                        const lz = rSt * Math.sin(stAng) + randNormal(0, spread);
+
+                        const px = ls.x + lx * basis.xx + ly * basis.yx + lz * basis.zx;
+                        const py = ls.y + lx * basis.xy + ly * basis.yy + lz * basis.zy;
+                        const pz = ls.z + lx * basis.xz + ly * basis.yz + lz * basis.zz;
+
+                        if (isAnther) {
+                            pushPoint(px, py, pz, 1.00, 0.72, 0.08, basis.yx, basis.yy, basis.yz);
+                        } else {
+                            pushPoint(px, py, pz, 0.85, 0.96, 0.65, basis.yx, basis.yy, basis.yz);
+                        }
+                    } else {
+                        const pIdx = i % 6;
+                        const isInner = (pIdx & 1) === 1;
+                        const pAngle = spin + pIdx * (Math.PI / 3);
+
+                        let u, vNorm, isRim = false;
+                        if (rand() < 0.24) {
+                            u = rand();
+                            vNorm = (rand() < 0.5 ? -1 : 1) * (0.88 + 0.12 * rand());
+                            isRim = true;
+                        } else {
+                            u = Math.pow(rand(), 0.82);
+                            vNorm = randUniform(-1, 1);
+                        }
+
+                        const pLen = ls.s * (isInner ? 1.02 : 1.12);
+                        const maxW = ls.s * (isInner ? 0.30 : 0.27);
+                        const width = Math.sin(Math.pow(u, 0.72) * Math.PI) * maxW;
+                        const v = vNorm * width;
+
+                        const radial = pLen * u;
+                        const yCurve = ls.s * (0.48 * u - 0.42 * u * u * u) + 0.03 * ls.s * (vNorm * vNorm);
+
+                        const ca = Math.cos(pAngle), sa = Math.sin(pAngle);
+                        const lx = radial * ca - v * sa + randNormal(0, 0.002);
+                        const ly = yCurve + randNormal(0, 0.002);
+                        const lz = radial * sa + v * ca + randNormal(0, 0.002);
+
+                        const px = ls.x + lx * basis.xx + ly * basis.yx + lz * basis.zx;
+                        const py = ls.y + lx * basis.xy + ly * basis.yy + lz * basis.zy;
+                        const pz = ls.z + lx * basis.xz + ly * basis.yz + lz * basis.zz;
+
+                        let cr, cg, cb;
+                        const absV = Math.abs(vNorm);
+                        if (isRim || absV > 0.76 || u > 0.91) {
+                            cr = 1.00; cg = 0.97; cb = 0.99;
+                        } else if (u < 0.24) {
+                            cr = 0.74; cg = 0.94; cb = 0.36;
+                        } else {
+                            const edgeMix = clamp((absV - 0.35) / 0.45, 0, 1);
+                            cr = 0.96 + 0.04 * edgeMix;
+                            cg = 0.14 + 0.70 * edgeMix;
+                            cb = 0.48 + 0.46 * edgeMix;
+                        }
+
+                        pushPoint(px, py, pz, cr, cg, cb, basis.yx, basis.yy, basis.yz);
+                    }
+                }
+            }
+
+            // ------------------------------------------
+            // E. 30 CỤM HOA BI TRẮNG KEM CHEN KHE HỞ
+            // ------------------------------------------
+            for (let g = 0; g < N_GYPSO; g++) {
+                let ang, rad, gy;
+                if (g < 8) {
+                    ang = (g / 8) * Math.PI * 2 + 0.48;
+                    rad = randUniform(0.45, 0.54);
+                    gy = randUniform(0.84, 0.92);
+                } else if (g < 24) {
+                    ang = ((g - 8) / 16) * Math.PI * 2 + 0.22;
+                    rad = randUniform(0.68, 0.77);
+                    gy = randUniform(0.71, 0.79);
+                } else {
+                    const fIdx = g - 24;
+                    ang = Math.PI * 0.5 + (-1.20 + fIdx * 0.48);
+                    rad = randUniform(0.58, 0.67);
+                    gy = randUniform(0.54, 0.64);
+                }
+                const gx = Math.cos(ang) * rad;
+                const gz = Math.sin(ang) * rad;
+
+                const subFlorets = 7;
+                for (let i = 0; i < PTS_GYPSO; i++) {
+                    const f = i % subFlorets;
+                    const fa = f * 2.39996 + g;
+                    const fr = (f === 0 ? 0.0 : 0.036 + (f % 3) * 0.012);
+                    const fx = gx + Math.cos(fa) * fr;
+                    const fy = gy + (f % 2) * 0.022;
+                    const fz = gz + Math.sin(fa) * fr;
+
+                    const phi = randUniform(0, Math.PI * 2);
+                    const cosT = randUniform(-1, 1);
+                    const sinT = Math.sqrt(1 - cosT * cosT);
+                    const r = 0.016 * Math.pow(rand(), 0.45);
+
+                    pushPoint(
+                        fx + r * sinT * Math.cos(phi),
+                        fy + r * cosT,
+                        fz + r * sinT * Math.sin(phi),
+                        1.00, 0.98 + randNormal(0, 0.015), 0.94 + randNormal(0, 0.02),
+                        sinT * Math.cos(phi), cosT + 0.4, sinT * Math.sin(phi)
+                    );
+                }
+            }
+
+            // ------------------------------------------
+            // F. 32 LÁ XANH ÔM GỌN TRONG MIỆNG GIẤY GÓI
+            // ------------------------------------------
+            for (let l = 0; l < N_LEAVES; l++) {
+                const ang = (l / N_LEAVES) * Math.PI * 2 + randUniform(-0.07, 0.07);
+                const radPos = randUniform(0.55, 0.65);
+                const cy = randUniform(0.66, 0.75);
+                const cx = Math.cos(ang) * radPos;
+                const cz = Math.sin(ang) * radPos;
+
+                const basis = buildBasisFromDir(Math.cos(ang) * 1.15, 0.62, Math.sin(ang) * 1.15);
+                const scale = randUniform(0.16, 0.22);
+
+                for (let i = 0; i < PTS_LEAF; i++) {
+                    let u, vNorm, isRim = false;
+                    if (rand() < 0.20) {
+                        u = rand();
+                        vNorm = (rand() < 0.5 ? -1 : 1) * (0.90 + 0.10 * rand());
+                        isRim = true;
+                    } else {
+                        u = rand();
+                        vNorm = randUniform(-1, 1);
+                    }
+                    const w = Math.sin(u * Math.PI) * 0.34 * scale;
+                    const v = vNorm * w;
+
+                    const lx = v + randNormal(0, 0.002);
+                    const ly = scale * 1.05 * u + randNormal(0, 0.002);
+                    const lz = -0.14 * scale * u * u + 0.03 * Math.abs(v) + randNormal(0, 0.002);
+
+                    const px = cx + lx * basis.xx + ly * basis.yx + lz * basis.zx;
+                    const py = cy + lx * basis.xy + ly * basis.yy + lz * basis.zy;
+                    const pz = cz + lx * basis.xz + ly * basis.yz + lz * basis.zz;
+
+                    const grad = isRim ? 1.25 : (0.72 + 0.36 * u);
+                    pushPoint(
+                        px, py, pz,
+                        0.15 * grad, 0.52 * grad, 0.22 * grad,
+                        basis.yx, basis.yy + 0.5, basis.yz
+                    );
+                }
+            }
+
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('aStartPos', new THREE.BufferAttribute(startPositions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+            geometry.setAttribute('aMeta', new THREE.BufferAttribute(metas, 2));
+            return geometry;
+        }
+
+        // ==========================================
+        // 3. CHÚ THỎ TRẮNG 3D POINT CLOUD
+        // ==========================================
+        function buildRabbitGeometry(densityScale) {
+            const sc = (n) => Math.max(80, Math.floor(n * densityScale));
+            const N_BODY = sc(3800);
+            const N_HEAD = sc(2600);
+            const N_EARS = sc(2400);
+            const N_TAIL = sc(950);
+            const N_LEGS = sc(1800);
+            const N_FACE = sc(450);
+            const TOTAL = N_BODY + N_HEAD + N_EARS + N_TAIL + N_LEGS + N_FACE;
+
+            const pos = new Float32Array(TOTAL * 3);
+            const col = new Float32Array(TOTAL * 3);
+            const part = new Float32Array(TOTAL);
+            let ptr = 0;
+
+            function addPt(x, y, z, r, g, b, partId) {
+                const i3 = ptr * 3;
+                pos[i3] = x; pos[i3 + 1] = y; pos[i3 + 2] = z;
+                col[i3] = clamp(r, 0, 1); col[i3 + 1] = clamp(g, 0, 1); col[i3 + 2] = clamp(b, 0, 1);
+                part[ptr] = partId;
+                ptr++;
+            }
+
+            function sampleEllipsoid(cx, cy, cz, rx, ry, rz, surfaceBias = 0.28) {
+                const u = randUniform(0, Math.PI * 2);
+                const cosT = randUniform(-1, 1);
+                const sinT = Math.sqrt(1 - cosT * cosT);
+                const rad = Math.pow(rand(), surfaceBias);
+                return [
+                    cx + rx * rad * sinT * Math.cos(u),
+                    cy + ry * rad * cosT,
+                    cz + rz * rad * sinT * Math.sin(u)
+                ];
+            }
+
+            // Thân mũm mĩm
+            for (let i = 0; i < N_BODY; i++) {
+                const [x, y, z] = sampleEllipsoid(0, 0.0, -0.02, 0.135, 0.115, 0.175, 0.24);
+                addPt(x, y, z, 0.99, 0.98, 1.00, 0.0);
+            }
+            // Đầu tròn
+            for (let i = 0; i < N_HEAD; i++) {
+                const [x, y, z] = sampleEllipsoid(0, 0.115, 0.145, 0.098, 0.092, 0.105, 0.24);
+                addPt(x, y, z, 1.00, 0.99, 1.00, 0.0);
+            }
+            // Đôi tai dài lòng hồng pastel
+            const halfEars = N_EARS >> 1;
+            for (let i = 0; i < N_EARS; i++) {
+                const side = i < halfEars ? -1 : 1;
+                const u = rand();
+                const ang = randUniform(0, Math.PI * 2);
+                const profile = Math.sin(Math.pow(u, 0.72) * Math.PI);
+                const rx = 0.029 * profile;
+                const rz = 0.015 * profile;
+                const isInner = Math.sin(ang) > 0.25 && u > 0.12 && u < 0.88;
+                const ex = side * (0.044 + 0.028 * u) + rx * Math.cos(ang);
+                const ey = 0.185 + 0.175 * u;
+                const ez = 0.135 - 0.055 * u + rz * Math.sin(ang);
+                addPt(ex, ey, ez, 1.0, isInner ? 0.74 : 0.98, isInner ? 0.83 : 1.0, 1.0);
+            }
+            // Đuôi bông tròn
+            for (let i = 0; i < N_TAIL; i++) {
+                const [x, y, z] = sampleEllipsoid(0, 0.035, -0.195, 0.056, 0.056, 0.056, 0.35);
+                addPt(x, y, z, 1.0, 0.99, 1.0, 0.0);
+            }
+            // 4 chân (trước & sau)
+            const quarterLegs = N_LEGS >> 2;
+            for (let i = 0; i < N_LEGS; i++) {
+                const idx = Math.floor(i / quarterLegs);
+                const side = (idx & 1) === 0 ? -1 : 1;
+                const isFront = idx < 2;
+                const [x, y, z] = isFront
+                    ? sampleEllipsoid(side * 0.068, -0.095, 0.095, 0.032, 0.058, 0.036, 0.3)
+                    : sampleEllipsoid(side * 0.092, -0.088, -0.090, 0.042, 0.052, 0.072, 0.3);
+                addPt(x, y, z, 0.98, 0.97, 1.0, isFront ? 2.0 : 3.0);
+            }
+            // Mắt đen & mũi hồng
+            for (let i = 0; i < N_FACE; i++) {
+                if (i < N_FACE * 0.34) {
+                    const [x, y, z] = sampleEllipsoid(0, 0.108, 0.246, 0.017, 0.013, 0.013, 0.4);
+                    addPt(x, y, z, 1.0, 0.56, 0.70, 0.0);
+                } else {
+                    const side = i < N_FACE * 0.67 ? -1 : 1;
+                    const [x, y, z] = sampleEllipsoid(side * 0.058, 0.132, 0.222, 0.015, 0.015, 0.015, 0.4);
+                    addPt(x, y, z, 0.08, 0.09, 0.14, 0.0);
+                }
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+            geo.setAttribute('aPart', new THREE.BufferAttribute(part, 1));
+            return geo;
+        }
+
+        // ==========================================
+        // 4. KHU VƯỜN CẨM TÚ CẦU 3D 360° NGẬP TRÀN HOA
+        // ==========================================
+        function buildHydrangeaGardenGeometry(densityScale) {
+            const sc = (n) => Math.max(80, Math.floor(n * densityScale));
+            const N_MEADOW = sc(40000);
+            const N_BUSHES = Math.max(125, Math.floor(220 * Math.sqrt(densityScale)));
+            const PTS_BUSH_BLOOMS = sc(620);
+            const PTS_BUSH_LEAVES = sc(210);
+            const TOTAL = N_MEADOW + N_BUSHES * (PTS_BUSH_BLOOMS + PTS_BUSH_LEAVES);
+
+            const pos = new Float32Array(TOTAL * 3);
+            const col = new Float32Array(TOTAL * 3);
+            const info = new Float32Array(TOTAL * 2); // [sizeFactor, phase]
+            let ptr = 0;
+
+            function getHillY(x, z) {
+                const dist = Math.hypot(x, z);
+                const rise = Math.max(0.0, (dist - 2.3) * 0.44);
+                const hill = Math.sin(x * 0.24) * 0.40 + Math.cos(z * 0.24) * 0.40 + Math.sin((x + z) * 0.17) * 0.28;
+                return -1.42 + rise + hill;
+            }
+
+            function addPt(x, y, z, r, g, b, sizeFactor, phase) {
+                const i3 = ptr * 3;
+                const i2 = ptr * 2;
+                pos[i3] = x; pos[i3 + 1] = y; pos[i3 + 2] = z;
+                col[i3] = clamp(r, 0, 1); col[i3 + 1] = clamp(g, 0, 1); col[i3 + 2] = clamp(b, 0, 1);
+                info[i2] = sizeFactor;
+                info[i2 + 1] = phase;
+                ptr++;
+            }
+
+            // 1. Thảm cỏ đồi & cánh hoa rơi rải rác
+            for (let i = 0; i < N_MEADOW; i++) {
+                const r = 2.0 + Math.pow(rand(), 0.72) * 14.0;
+                const th = randUniform(0, Math.PI * 2);
+                const x = r * Math.cos(th);
+                const z = r * Math.sin(th);
+                const y = getHillY(x, z) + randNormal(0, 0.07);
+                const isPetal = rand() < 0.36;
+                if (isPetal) {
+                    const isPink = rand() < 0.42;
+                    addPt(
+                        x, y + 0.05, z,
+                        isPink ? 0.90 : 0.54,
+                        isPink ? 0.62 : 0.76,
+                        isPink ? 0.88 : 1.00,
+                        1.42, randUniform(0, Math.PI * 2)
+                    );
+                } else {
+                    const shade = 0.58 + 0.36 * rand();
+                    addPt(x, y, z, 0.14 * shade, 0.34 * shade, 0.27 * shade, 1.05, randUniform(0, Math.PI * 2));
+                }
+            }
+
+            // 2. ~220 bụi Cẩm Tú Cầu nhiều chùm phủ kín 360°
+            const gardenPalettes = [
+                [0.44, 0.74, 1.00], // Xanh trời sáng
+                [0.54, 0.62, 1.00], // Xanh tím thanh tú
+                [0.68, 0.86, 1.00], // Xanh băng pastel
+                [0.78, 0.64, 0.98], // Tím oải hương
+                [0.98, 0.68, 0.86], // Hồng phấn
+                [0.92, 0.96, 1.00]  // Trắng kem ánh lam
+            ];
+
+            for (let b = 0; b < N_BUSHES; b++) {
+                const ring = b / N_BUSHES;
+                const r = 2.4 + Math.pow(ring, 0.82) * 11.8 + randUniform(-0.35, 0.35);
+                const th = b * 2.39996 + randUniform(-0.22, 0.22);
+                const bx = r * Math.cos(th);
+                const bz = r * Math.sin(th);
+                const baseY = getHillY(bx, bz);
+                const bushScale = randUniform(0.46, 0.90);
+                const pal = gardenPalettes[b % gardenPalettes.length];
+                const pal2 = gardenPalettes[(b + 2) % gardenPalettes.length];
+                const phase = randUniform(0, Math.PI * 2);
+
+                const clusterOffsets = [
+                    [0.0, 0.56 * bushScale, 0.0, 0.52 * bushScale],
+                    [0.36 * bushScale, 0.40 * bushScale, 0.24 * bushScale, 0.42 * bushScale],
+                    [-0.34 * bushScale, 0.44 * bushScale, -0.22 * bushScale, 0.44 * bushScale]
+                ];
+
+                for (let i = 0; i < PTS_BUSH_BLOOMS; i++) {
+                    const cl = clusterOffsets[i % 3];
+                    const u = randUniform(0, Math.PI * 2);
+                    const cosT = randUniform(-0.55, 1.0);
+                    const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+                    const rad = cl[3] * Math.pow(rand(), 0.26);
+                    const px = bx + cl[0] + rad * sinT * Math.cos(u);
+                    const py = baseY + cl[1] + rad * cosT * 0.86;
+                    const pz = bz + cl[2] + rad * sinT * Math.sin(u);
+                    const cPal = (i % 3 === 2) ? pal2 : pal;
+                    const bright = 0.84 + 0.24 * cosT;
+                    addPt(
+                        px, py, pz,
+                        cPal[0] * bright + randNormal(0, 0.03),
+                        cPal[1] * bright + randNormal(0, 0.03),
+                        cPal[2] * bright + randNormal(0, 0.03),
+                        1.68, phase
+                    );
+                }
+
+                // Tán lá xanh dưới bụi hoa
+                for (let i = 0; i < PTS_BUSH_LEAVES; i++) {
+                    const u = randUniform(0, Math.PI * 2);
+                    const rad = bushScale * 0.72 * Math.sqrt(rand());
+                    const px = bx + rad * Math.cos(u);
+                    const py = baseY + randUniform(0.02, 0.38 * bushScale);
+                    const pz = bz + rad * Math.sin(u);
+                    addPt(
+                        px, py, pz,
+                        0.15 + randNormal(0, 0.02),
+                        0.38 + randNormal(0, 0.03),
+                        0.26 + randNormal(0, 0.02),
+                        1.30, phase
+                    );
+                }
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+            geo.setAttribute('aInfo', new THREE.BufferAttribute(info, 2));
+            return geo;
+        }
+
+        // ==========================================
+        // 5. VỆT HẠT BỤI SÁNG & BẦU TRỜI CHẠNG VẠNG
+        // ==========================================
+        function buildSkyDome() {
+            const skyGeo = new THREE.SphereGeometry(42, 32, 20);
+            const skyMat = new THREE.ShaderMaterial({
+                side: THREE.BackSide,
+                depthWrite: false,
+                vertexShader: `
+                    varying vec3 vWorldPos;
+                    void main() {
+                        vec4 wp = modelMatrix * vec4(position, 1.0);
+                        vWorldPos = wp.xyz;
+                        gl_Position = projectionMatrix * viewMatrix * wp;
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vWorldPos;
+                    void main() {
+                        float h = normalize(vWorldPos).y;
+                        vec3 groundCol = vec3(0.07, 0.12, 0.21);
+                        vec3 horizonCol = vec3(0.18, 0.25, 0.42);
+                        vec3 zenithCol = vec3(0.07, 0.11, 0.22);
+                        vec3 col = h < 0.0
+                            ? mix(horizonCol, groundCol, clamp(-h * 2.5, 0.0, 1.0))
+                            : mix(horizonCol, zenithCol, pow(clamp(h, 0.0, 1.0), 0.6));
+                        gl_FragColor = vec4(col, 1.0);
+                    }
+                `
+            });
+            return new THREE.Mesh(skyGeo, skyMat);
+        }
+
+        function buildStardustGeometry(count = 1600) {
+            const pos = new Float32Array(count * 3);
+            const col = new Float32Array(count * 3);
+            const phase = new Float32Array(count);
+            for (let i = 0; i < count; i++) {
+                const r = randUniform(1.4, 8.5);
+                const th = randUniform(0, Math.PI * 2);
+                pos[i * 3] = r * Math.cos(th);
+                pos[i * 3 + 1] = randUniform(-1.2, 3.4);
+                pos[i * 3 + 2] = r * Math.sin(th);
+                const warm = rand() < 0.5;
+                col[i * 3] = warm ? 1.00 : 0.72;
+                col[i * 3 + 1] = warm ? 0.90 : 0.88;
+                col[i * 3 + 2] = warm ? 0.95 : 1.00;
+                phase[i] = randUniform(0, Math.PI * 2);
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+            geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+            return geo;
+        }
+
+        // ==========================================
+        // 6. CUSTOM GLSL SHADERS
+        // ==========================================
+        const bouquetVertexShader = `
+            attribute vec3 aStartPos;
+            attribute vec3 color;
+            attribute vec2 aMeta; // x = spawnTime, y = random seed
+
+            uniform float uTime;
+            uniform float uPixelRatio;
+            uniform float uSizeBoost;
+
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                float localT = uTime - aMeta.x;
+                if (localT < 0.0) {
+                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                    gl_PointSize = 0.0;
+                    vAlpha = 0.0;
+                    vColor = vec3(1.0);
+                    return;
+                }
+
+                float travel = clamp(localT / 1.45, 0.0, 1.0);
+                float ease = 1.0 - pow(1.0 - travel, 3.0);
+
+                // Hạt lượn cong nhẹ từ chú thỏ rồi tụ lại thành từng cánh hoa
+                float swirl = sin(travel * 3.14159) * (0.14 + 0.14 * aMeta.y);
+                float ang = aMeta.y * 6.28318 + travel * 2.4;
+                vec3 pos = mix(aStartPos, position, ease);
+                pos.x += cos(ang) * swirl;
+                pos.z += sin(ang) * swirl;
+                pos.y += sin(travel * 3.14159) * 0.08;
+
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                gl_Position = projectionMatrix * mvPosition;
+
+                float depthScale = clamp(4.6 / max(-mvPosition.z, 1.2), 0.80, 1.28);
+                float sparkSize = 1.0 + 0.55 * (1.0 - ease);
+                gl_PointSize = 2.25 * uSizeBoost * depthScale * sparkSize * min(uPixelRatio, 1.5);
+
+                vec3 n = normalize(normal);
+                vec3 keyLight = normalize(vec3(0.32, 0.90, 0.62));
+                vec3 rimLight = normalize(vec3(-0.55, 0.40, -0.65));
+                float diff = max(dot(n, keyLight), 0.0);
+                float rim = max(dot(n, rimLight), 0.0) * 0.24;
+                float spot = exp(-0.28 * length(pos - vec3(0.0, 0.82, 0.15)));
+
+                float lighting = 0.56 + 0.42 * diff + rim + 0.22 * spot;
+                vec3 sparkColor = vec3(1.0, 0.94, 0.98);
+                vColor = mix(sparkColor * 1.15, color * lighting, smoothstep(0.15, 0.82, travel));
+                vAlpha = smoothstep(0.0, 0.18, travel) * 0.94;
+            }
+        `;
+
+        const bouquetFragmentShader = `
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                if (vAlpha <= 0.01) discard;
+                vec2 c = gl_PointCoord - vec2(0.5);
+                float dist = dot(c, c);
+                if (dist > 0.25) discard;
+                float alpha = smoothstep(0.25, 0.06, dist) * vAlpha;
+                gl_FragColor = vec4(vColor, alpha);
+            }
+        `;
+
+        const rabbitVertexShader = `
+            attribute vec3 color;
+            attribute float aPart;
+
+            uniform float uClock;
+            uniform float uFade;
+            uniform float uPixelRatio;
+            uniform float uSizeBoost;
+
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                vec3 p = position;
+                float cycle = sin(uClock * 7.2);
+
+                if (aPart > 0.5 && aPart < 1.5) {
+                    p.z -= (p.y - 0.18) * (0.20 + 0.15 * cycle);
+                } else if (aPart > 1.5 && aPart < 2.5) {
+                    p.z += 0.055 * cycle;
+                    p.y += 0.032 * max(0.0, cycle);
+                } else if (aPart > 2.5) {
+                    p.z -= 0.065 * cycle;
+                    p.y += 0.036 * max(0.0, -cycle);
+                }
+
+                // Khi hoàn thành bó hoa, chú thỏ tan biến dần thành bụi sáng
+                float dissolve = 1.0 - uFade;
+                p.y += dissolve * 0.45;
+                p += normalize(p + vec3(0.001, 0.05, 0.001)) * dissolve * 0.42;
+
+                vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
+                gl_Position = projectionMatrix * mvPosition;
+                float depthScale = clamp(4.6 / max(-mvPosition.z, 1.0), 0.85, 1.45);
+                gl_PointSize = 2.6 * uSizeBoost * depthScale * min(uPixelRatio, 1.5);
+
+                vColor = mix(vec3(1.0, 0.94, 0.99), color * 1.08, uFade);
+                vAlpha = 0.94 * uFade;
+            }
+        `;
+
+        const rabbitFragmentShader = `
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                if (vAlpha <= 0.01) discard;
+                vec2 c = gl_PointCoord - vec2(0.5);
+                float dist = dot(c, c);
+                if (dist > 0.25) discard;
+                gl_FragColor = vec4(vColor, smoothstep(0.25, 0.04, dist) * vAlpha);
+            }
+        `;
+
+        const gardenVertexShader = `
+            attribute vec3 color;
+            attribute vec2 aInfo;
+
+            uniform float uClock;
+            uniform float uPixelRatio;
+            uniform float uSizeBoost;
+
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                vec3 pos = position;
+                float sway = sin(uClock * 0.72 + aInfo.y) * 0.055;
+                pos.x += sway;
+                pos.z += cos(uClock * 0.58 + aInfo.y) * 0.038;
+
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                gl_Position = projectionMatrix * mvPosition;
+
+                float distCam = length(mvPosition.xyz);
+                float bokeh = clamp(distCam * 0.14, 1.0, 2.35);
+                float depthScale = clamp(5.8 / max(-mvPosition.z, 1.4), 0.56, 1.38);
+                gl_PointSize = 2.55 * uSizeBoost * aInfo.x * depthScale * bokeh * min(uPixelRatio, 1.5);
+
+                float fogFactor = clamp((distCam - 4.2) / 14.5, 0.0, 1.0);
+                vec3 fogColor = vec3(0.20, 0.27, 0.45);
+                vColor = mix(color * 0.98, fogColor, fogFactor * 0.45);
+                vAlpha = mix(0.84, 0.34, fogFactor);
+            }
+        `;
+
+        const gardenFragmentShader = `
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                vec2 c = gl_PointCoord - vec2(0.5);
+                float dist = dot(c, c);
+                if (dist > 0.25) discard;
+                float alpha = smoothstep(0.25, 0.03, dist) * vAlpha;
+                gl_FragColor = vec4(vColor, alpha);
+            }
+        `;
+
+        const stardustVertexShader = `
+            attribute vec3 color;
+            attribute float aPhase;
+
+            uniform float uClock;
+            uniform float uPixelRatio;
+
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                vec3 pos = position;
+                pos.y += sin(uClock * 0.36 + aPhase) * 0.16;
+                pos.x += cos(uClock * 0.24 + aPhase * 1.3) * 0.10;
+
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                gl_Position = projectionMatrix * mvPosition;
+                gl_PointSize = (1.8 + 0.9 * sin(uClock * 0.9 + aPhase)) * min(uPixelRatio, 1.5);
+                vColor = color;
+                vAlpha = 0.28 + 0.24 * (0.5 + 0.5 * sin(uClock * 1.1 + aPhase));
+            }
+        `;
+
+        const stardustFragmentShader = `
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            void main() {
+                vec2 c = gl_PointCoord - vec2(0.5);
+                float dist = dot(c, c);
+                if (dist > 0.25) discard;
+                gl_FragColor = vec4(vColor, smoothstep(0.25, 0.02, dist) * vAlpha);
+            }
+        `;
+
+        // ==========================================
+        // 7. KHỞI TẠO CẢNH THREE.JS & VÒNG LẶP RENDER
+        // ==========================================
+        let initialized = false;
+        function init() {
+            if (initialized) return;
+            initialized = true;
+
+            const loader = document.getElementById('loader');
+            const loaderText = document.getElementById('loader-text');
+
+            try {
+                const isMobile = window.innerWidth < 768 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+                const densityScale = isMobile ? 0.34 : 0.72;
+                const sizeBoost = isMobile ? 1.38 : 1.05;
+
+                const container = document.getElementById('canvas-container');
+                const scene = new THREE.Scene();
+                scene.background = new THREE.Color(0x131c33);
+
+                const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 90);
+                const defaultTarget = new THREE.Vector3(0, 0.26, 0);
+                camera.position.set(0.0, 2.28, isMobile ? 4.35 : 3.80);
+
+                const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+                const pixelRatio = Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2);
+                renderer.setPixelRatio(pixelRatio);
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                container.appendChild(renderer.domElement);
+
+                // OrbitControls: tắt tự xoay để không nhức mắt, vẫn kéo xoay & thu phóng tự do
+                const controls = new OrbitControls(camera, renderer.domElement);
+                controls.target.copy(defaultTarget);
+                controls.enableDamping = true;
+                controls.dampingFactor = 0.06;
+                controls.autoRotate = false;
+                controls.minDistance = 2.0;
+                controls.maxDistance = 8.5;
+                controls.maxPolarAngle = Math.PI * 0.62;
+                controls.update();
+
+                // 1. Bầu trời chạng vạng
+                scene.add(buildSkyDome());
+
+                // 2. Khu vườn Cẩm Tú Cầu 3D 360°
+                const gardenUniforms = {
+                    uClock: { value: 0.0 },
+                    uPixelRatio: { value: pixelRatio },
+                    uSizeBoost: { value: sizeBoost }
+                };
+                const gardenPoints = new THREE.Points(
+                    buildHydrangeaGardenGeometry(densityScale),
+                    new THREE.ShaderMaterial({
+                        vertexShader: gardenVertexShader,
+                        fragmentShader: gardenFragmentShader,
+                        uniforms: gardenUniforms,
+                        transparent: true,
+                        depthWrite: false
+                    })
+                );
+                scene.add(gardenPoints);
+
+                // 3. Bó Hoa Hồng & Hoa Ly sắc nét
+                const bouquetUniforms = {
+                    uTime: { value: 0.0 },
+                    uPixelRatio: { value: pixelRatio },
+                    uSizeBoost: { value: sizeBoost }
+                };
+                const bouquetPoints = new THREE.Points(
+                    buildBouquetGeometry(densityScale),
+                    new THREE.ShaderMaterial({
+                        vertexShader: bouquetVertexShader,
+                        fragmentShader: bouquetFragmentShader,
+                        uniforms: bouquetUniforms,
+                        transparent: true,
+                        depthWrite: true
+                    })
+                );
+                scene.add(bouquetPoints);
+
+                // 4. Chú thỏ trắng 3D
+                const rabbitUniforms = {
+                    uClock: { value: 0.0 },
+                    uFade: { value: 1.0 },
+                    uPixelRatio: { value: pixelRatio },
+                    uSizeBoost: { value: sizeBoost }
+                };
+                const rabbitPoints = new THREE.Points(
+                    buildRabbitGeometry(densityScale),
+                    new THREE.ShaderMaterial({
+                        vertexShader: rabbitVertexShader,
+                        fragmentShader: rabbitFragmentShader,
+                        uniforms: rabbitUniforms,
+                        transparent: true,
+                        depthWrite: true
+                    })
+                );
+                scene.add(rabbitPoints);
+
+                // 5. Vệt bụi sáng phía sau chú thỏ
+                const TRAIL_COUNT = 260;
+                const trailPos = new Float32Array(TRAIL_COUNT * 3);
+                const trailCol = new Float32Array(TRAIL_COUNT * 3);
+                const trailAge = new Float32Array(TRAIL_COUNT).fill(1.0);
+                for (let i = 0; i < TRAIL_COUNT; i++) {
+                    trailCol[i * 3] = 1.0;
+                    trailCol[i * 3 + 1] = 0.90 + 0.08 * rand();
+                    trailCol[i * 3 + 2] = 0.95 + 0.05 * rand();
+                }
+                const trailGeo = new THREE.BufferGeometry();
+                trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPos, 3));
+                trailGeo.setAttribute('color', new THREE.BufferAttribute(trailCol, 3));
+                trailGeo.setAttribute('aAge', new THREE.BufferAttribute(trailAge, 1));
+
+                const trailPoints = new THREE.Points(
+                    trailGeo,
+                    new THREE.ShaderMaterial({
+                        uniforms: { uPixelRatio: { value: pixelRatio } },
+                        vertexShader: `
+                            attribute vec3 color;
+                            attribute float aAge;
+                            uniform float uPixelRatio;
+                            varying vec3 vColor;
+                            varying float vAlpha;
+                            void main() {
+                                vec4 mv = modelViewMatrix * vec4(position, 1.0);
+                                gl_Position = projectionMatrix * mv;
+                                gl_PointSize = (1.0 - aAge) * 5.2 * min(uPixelRatio, 1.5);
+                                vColor = color;
+                                vAlpha = (1.0 - aAge) * 0.85;
+                            }
+                        `,
+                        fragmentShader: `
+                            varying vec3 vColor;
+                            varying float vAlpha;
+                            void main() {
+                                if (vAlpha <= 0.01) discard;
+                                vec2 c = gl_PointCoord - vec2(0.5);
+                                float d = dot(c, c);
+                                if (d > 0.25) discard;
+                                gl_FragColor = vec4(vColor, smoothstep(0.25, 0.02, d) * vAlpha);
+                            }
+                        `,
+                        transparent: true,
+                        depthWrite: false,
+                        blending: THREE.AdditiveBlending
+                    })
+                );
+                scene.add(trailPoints);
+
+                // 6. Hạt bụi sáng lơ lửng trong vườn
+                const stardustUniforms = {
+                    uClock: { value: 0.0 },
+                    uPixelRatio: { value: pixelRatio }
+                };
+                scene.add(new THREE.Points(
+                    buildStardustGeometry(isMobile ? 900 : 1600),
+                    new THREE.ShaderMaterial({
+                        vertexShader: stardustVertexShader,
+                        fragmentShader: stardustFragmentShader,
+                        uniforms: stardustUniforms,
+                        transparent: true,
+                        depthWrite: false,
+                        blending: THREE.AdditiveBlending
+                    })
+                ));
+
+                // Ẩn loader mượt mà
+                if (loader) {
+                    loader.style.opacity = '0';
+                    setTimeout(() => loader.remove(), 650);
+                }
+
+                window.addEventListener('resize', () => {
+                    camera.aspect = window.innerWidth / window.innerHeight;
+                    camera.updateProjectionMatrix();
+                    renderer.setSize(window.innerWidth, window.innerHeight);
+                });
+
+                const startClock = performance.now();
+                let lastTime = startClock;
+                let trailCursor = 0;
+                const curPos = { x: 0, y: 0, z: 0 };
+                const nextPos = { x: 0, y: 0, z: 0 };
+
+                function animate(now) {
+                    requestAnimationFrame(animate);
+                    const dt = Math.min((now - lastTime) * 0.001, 0.05);
+                    lastTime = now;
+
+                    const elapsed = (now - startClock) * 0.001;
+                    bouquetUniforms.uTime.value = elapsed;
+                    rabbitUniforms.uClock.value = elapsed;
+                    gardenUniforms.uClock.value = elapsed;
+                    stardustUniforms.uClock.value = elapsed;
+
+                    // Chú thỏ chạy xoắn ốc trong 11.5s rồi tan biến trong 1.6s và biến mất hẳn
+                    if (elapsed <= BUILD_DURATION + FADE_DURATION) {
+                        rabbitPoints.visible = true;
+                        const p = Math.min(elapsed / BUILD_DURATION, 1.0);
+                        getRabbitSpiralPos(p, curPos);
+                        getRabbitSpiralPos(Math.min(p + 0.004, 1.0), nextPos);
+
+                        rabbitPoints.position.set(curPos.x, curPos.y, curPos.z);
+                        const dx = nextPos.x - curPos.x;
+                        const dz = nextPos.z - curPos.z;
+                        if (Math.hypot(dx, dz) > 1e-5) {
+                            rabbitPoints.rotation.y = Math.atan2(dx, dz);
+                        }
+
+                        if (elapsed <= BUILD_DURATION) {
+                            rabbitUniforms.uFade.value = 1.0;
+                            for (let k = 0; k < 3; k++) {
+                                const idx = trailCursor % TRAIL_COUNT;
+                                trailPos[idx * 3] = curPos.x + randNormal(0, 0.05);
+                                trailPos[idx * 3 + 1] = curPos.y + randNormal(0, 0.05);
+                                trailPos[idx * 3 + 2] = curPos.z + randNormal(0, 0.05);
+                                trailAge[idx] = 0.0;
+                                trailCursor++;
+                            }
+                        } else {
+                            const fadeP = clamp((elapsed - BUILD_DURATION) / FADE_DURATION, 0.0, 1.0);
+                            rabbitUniforms.uFade.value = 1.0 - fadeP;
+                        }
+                    } else {
+                        rabbitPoints.visible = false;
+                    }
+
+                    // Cập nhật phai mờ cho vệt bụi sáng
+                    let anyTrailAlive = false;
+                    for (let i = 0; i < TRAIL_COUNT; i++) {
+                        if (trailAge[i] < 1.0) {
+                            trailAge[i] = Math.min(1.0, trailAge[i] + dt * 0.85);
+                            trailPos[i * 3 + 1] += dt * 0.08;
+                            anyTrailAlive = true;
+                        }
+                    }
+                    if (anyTrailAlive || elapsed <= BUILD_DURATION + FADE_DURATION + 1.5) {
+                        trailGeo.attributes.position.needsUpdate = true;
+                        trailGeo.attributes.aAge.needsUpdate = true;
+                    }
+
+                    controls.update();
+                    renderer.render(scene, camera);
+                }
+
+                requestAnimationFrame(animate);
+            } catch (err) {
+                if (loaderText) {
+                    loaderText.textContent = 'Không thể khởi tạo 3D: ' + (err && err.message ? err.message : String(err));
+                    loaderText.classList.remove('text-pink-100/85');
+                    loaderText.classList.add('text-rose-300');
+                }
+                const spinner = loader ? loader.querySelector('.animate-spin') : null;
+                if (spinner) spinner.remove();
+            }
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => setTimeout(init, 20));
+        } else {
+            setTimeout(init, 20);
+        }
+    </script>
+</body>
+</html>
